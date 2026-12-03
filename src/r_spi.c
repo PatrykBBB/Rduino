@@ -74,12 +74,17 @@ int beginConfigured(int spi, int speed, int noCS)
     return openSpi(spi, speed, noCS == DISABLE_CS ? SPI_NO_CS : SPI_MODE_0);
 }
 
-void end(int spi)
+void rduinoCloseSpi(int spi)
 {
     if (isOpen(spi)) {
         close(spis[spi].spi);
         spis[spi].spi = -1;
     }
+}
+
+void end(int spi)
+{
+    rduinoCloseSpi(spi);
 }
 
 void setBitOrder(int spi, int order)

@@ -24,6 +24,7 @@ enum no_cs
 void begin(int spi);
 int beginConfigured(int spi, int speed, int noCS);
 void end(int spi);
+void rduinoCloseSpi(int spi);
 
 void setBitOrder(int spi, int order);
 void setClockSpeed(int spi, int speed);
