@@ -1,4 +1,6 @@
 #include <unistd.h>
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <linux/spi/spidev.h>
@@ -17,37 +19,72 @@ struct spi_info
     int speed;
 };
 
-struct spi_info spis[SPI_CNT];
+static struct spi_info spis[SPI_CNT] = {
+    {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0},
+    {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}
+};
 
+static bool isOpen(int spi)
+{
+    return spi >= 0 && spi < SPI_CNT && spis[spi].spi >= 0;
+}
+
+static int openSpi(int spi, uint32_t speed, uint8_t mode)
+{
+    if (spi < 0 || spi >= SPI_CNT) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (isOpen(spi)) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    char device[32];
+    snprintf(device, sizeof(device), "/dev/spidev%d.0", spi);
+    int fd = open(device, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+
+    uint8_t bits = 8;
+    if (ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 ||
+        ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0 ||
+        (speed && ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    spis[spi] = (struct spi_info){fd, mode, speed};
+    return 0;
+}
 
 void begin(int spi)
 {
-    if (spi >= SPI_CNT || spis[spi].spi != 0) 
-        return;
+    if (spi >= 0 && spi < SPI_CNT && !isOpen(spi))
+        openSpi(spi, spis[spi].speed, spis[spi].mode);
+}
 
-    char device[16] = {0};
-    sprintf(device, "/dev/spidev%d.0", spi);
-    spis[spi].spi = open(device, O_RDWR);
-
-    int bits = 8;
-
-    ioctl(spis[spi].spi, SPI_IOC_WR_MAX_SPEED_HZ, &spis[spi].speed);
-    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &spis[spi].mode);
-	ioctl(spis[spi].spi, SPI_IOC_WR_BITS_PER_WORD, &bits);
+int beginConfigured(int spi, int speed, int noCS)
+{
+    if (speed <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return openSpi(spi, speed, noCS == DISABLE_CS ? SPI_NO_CS : SPI_MODE_0);
 }
 
 void end(int spi)
 {
-    if (spi >= SPI_CNT || spis[spi].spi == 0) 
-        return;
-
-    close(spis[spi].spi);
-    spis[spi].spi = 0;
+    if (isOpen(spi)) {
+        close(spis[spi].spi);
+        spis[spi].spi = -1;
+    }
 }
 
 void setBitOrder(int spi, int order)
 {
-    if (spi >= SPI_CNT || spis[spi].spi == 0) 
+    if (!isOpen(spi))
         return;
 
     if(order == LSBFIRST)
@@ -55,12 +92,13 @@ void setBitOrder(int spi, int order)
     else
         spis[spi].mode &= ~SPI_LSB_FIRST;
 
-    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &spis[spi].mode);
+    uint8_t configuredMode = spis[spi].mode;
+    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &configuredMode);
 }
 
 void setClockSpeed(int spi, int speed)
 {
-    if (spi >= SPI_CNT || spis[spi].spi == 0) 
+    if (!isOpen(spi))
         return;
 
     spis[spi].speed = speed;
@@ -70,7 +108,7 @@ void setClockSpeed(int spi, int speed)
 
 void setDataMode(int spi, int mode)
 {
-    if (spi >= SPI_CNT || spis[spi].spi == 0) 
+    if (!isOpen(spi))
         return;
 
     spis[spi].mode &= ~0x03;
@@ -94,12 +132,13 @@ void setDataMode(int spi, int mode)
             break;
     }
 
-    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &spis[spi].mode);
+    uint8_t configuredMode = spis[spi].mode;
+    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &configuredMode);
 }
 
 void setNoCS(int spi, int disable)
 {
-    if (spi >= SPI_CNT || spis[spi].spi == 0) 
+    if (!isOpen(spi))
         return;
 
     if(disable == DISABLE_CS)
@@ -107,14 +146,19 @@ void setNoCS(int spi, int disable)
     else
         spis[spi].mode &= ~SPI_NO_CS;
 
-    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &spis[spi].mode);
+    uint8_t configuredMode = spis[spi].mode;
+    ioctl(spis[spi].spi, SPI_IOC_WR_MODE, &configuredMode);
 }
 
 int transfer(int spi, void* tx, void* rx, int length)
 {
+    if (!isOpen(spi) || length <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
     struct spi_ioc_transfer tr = {
-		.tx_buf = (unsigned long)tx,
-		.rx_buf = (unsigned long)rx,
+		.tx_buf = (uintptr_t)tx,
+		.rx_buf = (uintptr_t)rx,
 		.len = length,
 		.delay_usecs = 0,
 		.speed_hz = spis[spi].speed,
@@ -167,8 +211,8 @@ void* interruptThreadArg_spi(void* attr)
 int transferInterruptArg(int spi, void* tx, void* rx, int length, void(*callback)(void*), void* params)
 {
     struct spi_ioc_transfer tr = {
-		.tx_buf = (unsigned long)tx,
-		.rx_buf = (unsigned long)rx,
+		.tx_buf = (uintptr_t)tx,
+		.rx_buf = (uintptr_t)rx,
 		.len = length,
 		.delay_usecs = 0,
 		.speed_hz = spis[spi].speed,
@@ -196,8 +240,8 @@ int transferInterruptArg(int spi, void* tx, void* rx, int length, void(*callback
 int transferInterrupt(int spi, void* tx, void* rx, int length, void(*callback)(int))
 {
     struct spi_ioc_transfer tr = {
-		.tx_buf = (unsigned long)tx,
-		.rx_buf = (unsigned long)rx,
+		.tx_buf = (uintptr_t)tx,
+		.rx_buf = (uintptr_t)rx,
 		.len = length,
 		.delay_usecs = 0,
 		.speed_hz = spis[spi].speed,

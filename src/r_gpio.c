@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <gpiod.h>
 
@@ -13,7 +16,8 @@ struct gpiod_chip* rpi_chip = NULL;
 struct gpio_info
 {
     struct gpiod_line* line;
-    int interrupt;
+    pthread_t interrupt;
+    int hasInterrupt;
 };
 
 //array of informations about all GPIOs
@@ -29,12 +33,18 @@ int setMode(int pin, int mode)
 {
     tryInitGpio();
 
-    if(pin < 0) return -1;
-
-    gpios[pin].line = gpiod_chip_get_line(rpi_chip, pin);
-    gpiod_line_release(gpios[pin].line);
+    if (pin < 0 || pin >= RGPIO_COUNT) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!rpi_chip)
+        return -1;
 
     detachInterrupt(pin);
+    if (gpios[pin].line)
+        gpiod_line_release(gpios[pin].line);
+    gpios[pin].line = gpiod_chip_get_line(rpi_chip, pin);
+    if (!gpios[pin].line) return -1;
 
     switch(mode)
     {
@@ -60,167 +70,125 @@ int setMode(int pin, int mode)
 
 void digitalWrite(int pin, int value)
 {
-    if(pin < 0) return;
+    digitalWriteChecked(pin, value);
+}
 
-    gpiod_line_set_value(gpios[pin].line, value);
-    return;
+int digitalWriteChecked(int pin, int value)
+{
+    if (pin < 0 || pin >= RGPIO_COUNT || !gpios[pin].line) {
+        errno = EINVAL;
+        return -1;
+    }
+    return gpiod_line_set_value(gpios[pin].line, value);
 }
 
 int digitalRead(int pin)
 {
-    if(pin < 0) return -1;
+    if(pin < 0 || pin >= RGPIO_COUNT || !gpios[pin].line) return -1;
 
     return gpiod_line_get_value(gpios[pin].line);
 }
 
 int waitInterrupt(int pin)
 {
-    if(pin < 0) return -1;
-
-    int ret;
-    ret = gpiod_line_event_wait(gpios[pin].line, NULL);
-    if(ret < 0) return ret;
+    if (pin < 0 || pin >= RGPIO_COUNT || !gpios[pin].line)
+        return -1;
 
     struct gpiod_line_event event;
-    ret =  gpiod_line_event_read(gpios[pin].line, &event);
-
+    if (gpiod_line_event_wait(gpios[pin].line, NULL) <= 0 ||
+        gpiod_line_event_read(gpios[pin].line, &event) < 0)
+        return -1;
     return event.event_type;
 }
 
-struct interruptAttr_gpio
+struct interruptArgs
 {
     int pin;
-    void(*callback)();
+    void (*callback)(void);
+    void (*callbackArg)(void*);
+    void (*callbackEdge)(int, int, void*);
     void* params;
-    volatile bool copied;
 };
 
-void* interruptThreadArg_gpio(void* attr)
+static void* interruptThread(void* data)
 {
-    int pin = ((struct interruptAttr_gpio*)attr)->pin;
-    void(*callback)(void*) = ((struct interruptAttr_gpio*)attr)->callback;
-    void* params = ((struct interruptAttr_gpio*)attr)->params;
-    ((struct interruptAttr_gpio*)attr)->copied = true;
-
-    while(1)
-    {
-        int edge = waitInterrupt(pin);
-        if(edge > 0)
-            callback(params);
+    struct interruptArgs args = *(struct interruptArgs*)data;
+    free(data);
+    for (;;) {
+        int edge = waitInterrupt(args.pin);
+        if (edge < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "GPIO %d event read failed\n", args.pin);
+            if (args.callbackEdge) {
+                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+                args.callbackEdge(args.pin, -1, args.params);
+            }
+            return NULL;
+        }
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+        if (args.callbackEdge)
+            args.callbackEdge(args.pin, edge, args.params);
+        else if (args.callbackArg)
+            args.callbackArg(args.params);
+        else
+            args.callback();
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
     }
-
-    return NULL;
 }
 
-void* interruptThread_gpio(void* attr)
+static int attach(int mode, struct interruptArgs args)
 {
-    int pin = ((struct interruptAttr_gpio*)attr)->pin;
-    void(*callback)() = ((struct interruptAttr_gpio*)attr)->callback;
-    ((struct interruptAttr_gpio*)attr)->copied = true;
-
-    while(1)
-    {
-        int edge = waitInterrupt(pin);
-        if(edge > 0)
-            callback();
+    if (mode != ISR_RISING && mode != ISR_FALLING && mode != ISR_BOTH) {
+        errno = EINVAL;
+        return -1;
     }
+    if (setMode(args.pin, mode) < 0)
+        return -1;
 
-    return NULL;
+    struct interruptArgs* data = malloc(sizeof(*data));
+    if (!data) {
+        gpiod_line_release(gpios[args.pin].line);
+        gpios[args.pin].line = NULL;
+        return -1;
+    }
+    *data = args;
+    struct gpio_info* gpio = &gpios[args.pin];
+    // Inherit the service scheduling policy and priority.
+    int result = pthread_create(&gpio->interrupt, NULL, interruptThread, data);
+    if (result != 0) {
+        free(data);
+        gpiod_line_release(gpio->line);
+        gpio->line = NULL;
+        errno = result;
+        return -1;
+    }
+    gpio->hasInterrupt = 1;
+    return 0;
+}
+
+int attachInterruptEdge(int pin, int mode, void(*callback)(int, int, void*), void* params)
+{
+    return attach(mode, (struct interruptArgs){pin, NULL, NULL, callback, params});
 }
 
 int attachInterruptArg(int pin, int mode, void(*callback)(void*), void* params)
 {
-    tryInitGpio();
-    
-    if(pin < 0) return -1;
-
-    gpios[pin].line = gpiod_chip_get_line(rpi_chip, pin);
-    gpiod_line_release(gpios[pin].line);
-
-    detachInterrupt(pin);
-
-    int ret;
-    switch(mode)
-    {
-        case ISR_RISING:
-            ret = gpiod_line_request_rising_edge_events(gpios[pin].line, RGPIO_CONSUMER);
-            break;
-        case ISR_FALLING:
-            ret = gpiod_line_request_falling_edge_events(gpios[pin].line, RGPIO_CONSUMER);
-            break;
-        case ISR_BOTH:
-            ret = gpiod_line_request_both_edges_events(gpios[pin].line, RGPIO_CONSUMER);
-            break;
-    }
-
-
-    pthread_t tid;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
-    struct sched_param shparam = {sched_get_priority_max(SCHED_FIFO)};
-    pthread_attr_setschedparam(&attr, &shparam);
-    
-    struct interruptAttr_gpio intAttr = {pin, callback, params, 0};
-    ret = pthread_create(&tid, &attr, &interruptThreadArg_gpio, &intAttr);
-
-    if(ret < 0) return ret;
-
-    while(intAttr.copied == false) {};
-
-    gpios[pin].interrupt = tid;
-    return tid;
+    return attach(mode, (struct interruptArgs){pin, NULL, callback, NULL, params});
 }
 
-
-int attachInterrupt(int pin, int mode, void(*callback)())
+int attachInterrupt(int pin, int mode, void(*callback)(void))
 {
-    tryInitGpio();
-
-    if(pin < 0) return -1;
-
-    gpios[pin].line = gpiod_chip_get_line(rpi_chip, pin);
-    gpiod_line_release(gpios[pin].line);
-
-    detachInterrupt(pin);
-
-    int ret;
-    switch(mode)
-    {
-        case ISR_RISING:
-            ret = gpiod_line_request_rising_edge_events(gpios[pin].line, RGPIO_CONSUMER);
-            break;
-        case ISR_FALLING:
-            ret = gpiod_line_request_falling_edge_events(gpios[pin].line, RGPIO_CONSUMER);
-            break;
-        case ISR_BOTH:
-            ret = gpiod_line_request_both_edges_events(gpios[pin].line, RGPIO_CONSUMER);
-            break;
-    }
-
-
-    pthread_t tid;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
-    struct sched_param shparam = {sched_get_priority_max(SCHED_FIFO)};
-    pthread_attr_setschedparam(&attr, &shparam);
-    
-    struct interruptAttr_gpio intAttr = {pin, callback, NULL, 0};
-    ret = pthread_create(&tid, &attr, &interruptThread_gpio, &intAttr);
-
-    if(ret < 0) return ret;
-
-    while(intAttr.copied == false) {};
-    
-    gpios[pin].interrupt = tid;
-    return tid;
+    return attach(mode, (struct interruptArgs){pin, callback, NULL, NULL, NULL});
 }
 
 void detachInterrupt(int pin)
 {
-    if (gpios[pin].interrupt != 0)
-        pthread_cancel(gpios[pin].interrupt);
+    if (pin < 0 || pin >= RGPIO_COUNT || !gpios[pin].hasInterrupt)
+        return;
+    pthread_cancel(gpios[pin].interrupt);
+    pthread_join(gpios[pin].interrupt, NULL);
+    gpios[pin].hasInterrupt = 0;
+    gpiod_line_release(gpios[pin].line);
+    gpios[pin].line = NULL;
 }

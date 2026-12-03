@@ -25,11 +25,13 @@ enum pin_state
 int setMode(int pin, int mode);
 
 void digitalWrite(int pin, int value);
+int digitalWriteChecked(int pin, int value);
 int digitalRead(int pin);
 
 int waitInterrupt(int pin);
 int attachInterrupt(int pin, int mode, void(*callback)());
 int attachInterruptArg(int pin, int mode, void(*callback)(void*), void* params);
+int attachInterruptEdge(int pin, int mode, void(*callback)(int, int, void*), void* params);
 void detachInterrupt(int pin);
 
 #endif
