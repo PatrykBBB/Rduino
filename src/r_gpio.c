@@ -68,11 +68,6 @@ int setMode(int pin, int mode)
     }
 }
 
-void digitalWrite(int pin, int value)
-{
-    digitalWriteChecked(pin, value);
-}
-
 int digitalWriteChecked(int pin, int value)
 {
     if (pin < 0 || pin >= RGPIO_COUNT || !gpios[pin].line) {
@@ -80,6 +75,11 @@ int digitalWriteChecked(int pin, int value)
         return -1;
     }
     return gpiod_line_set_value(gpios[pin].line, value);
+}
+
+void digitalWrite(int pin, int value)
+{
+    digitalWriteChecked(pin, value);
 }
 
 int digitalRead(int pin)

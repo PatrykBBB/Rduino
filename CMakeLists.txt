@@ -21,8 +21,8 @@ add_library(${APP_LIB_NAME} SHARED ${SOURCES} ${HEADERS})
 
 #include headers and libs
 target_include_directories(${APP_LIB_NAME} PUBLIC 
-$<BUILD_INTERFACE:${MY_LIBRARY_SOURCE_DIR}/include>
-$<INSTALL_INTERFACE:${include_dest}>)
+$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+$<INSTALL_INTERFACE:${INCLUDE_DEST}>)
 
 target_link_libraries(${APP_LIB_NAME} PRIVATE ${LIBS_TO_LINK})
 
